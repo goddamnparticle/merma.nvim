@@ -1,4 +1,4 @@
--- Floating preview window drawn with the kitty graphics protocol.
+-- Floating preview window, drawn with the kitty graphics protocol or sixel.
 --
 -- Every view change (pan / zoom / resize) asks the renderer for a fresh
 -- screenshot of exactly the window's pixel size, so text stays crisp at any
@@ -7,12 +7,16 @@
 local config = require("merma.config")
 local renderer = require("merma.renderer")
 local kitty = require("merma.kitty")
+local sixel = require("merma.sixel")
+local term = require("merma.term")
 local blocks = require("merma.block")
 
 local M = {}
 
 local ns = vim.api.nvim_create_namespace("merma.float")
+local paint_ns = vim.api.nvim_create_namespace("merma.float.paint")
 local image_id = math.random(32, 250)
+local ZINDEX = 60
 
 ---@class merma.FloatState
 local S = nil
@@ -33,25 +37,69 @@ local function size_of(v, total)
   return math.min(math.floor(v), total)
 end
 
-local function layout()
+--- Which image protocol the float will use, or nil if the terminal has none.
+---@return "kitty"|"sixel"|nil
+function M.protocol()
+  local p = opts().protocol
+  if p == "kitty" or p == "sixel" then
+    return p
+  end
+  if kitty.supported() then
+    return "kitty"
+  end
+  if sixel.supported() then
+    return "sixel"
+  end
+  return nil
+end
+
+local function layout(proto)
   local o = opts()
   local border = has_border() and 2 or 0
   local ew, eh = vim.o.columns, vim.o.lines - vim.o.cmdheight - (vim.o.laststatus > 0 and 1 or 0)
-  local cols = math.min(size_of(o.width, ew) - border, kitty.max_cells)
-  local rows = math.min(size_of(o.height, eh) - border, kitty.max_cells)
+  -- kitty placeholders can only address as many rows/columns as there are diacritics
+  local max = proto == "kitty" and kitty.max_cells or math.huge
+  local cols = math.min(size_of(o.width, ew) - border, max)
+  local rows = math.min(size_of(o.height, eh) - border, max)
   cols, rows = math.max(cols, 10), math.max(rows, 4)
+  local row = math.floor((eh - rows - border) / 2)
+  if proto == "sixel" then
+    -- a sixel that touches the last screen line makes the terminal scroll
+    local last = row + border / 2 + rows -- 1-based screen line of the last content row
+    if last >= vim.o.lines then
+      rows = math.max(1, rows - (last - vim.o.lines + 1))
+    end
+  end
   return {
     relative = "editor",
     width = cols,
     height = rows,
     col = math.floor((ew - cols - border) / 2),
-    row = math.floor((eh - rows - border) / 2),
+    row = row,
   }
 end
 
+-- 1-based screen cell of the window's top-left content cell
+local function screen_origin(cfg)
+  local b = has_border() and 1 or 0
+  return cfg.row + b + 1, cfg.col + b + 1
+end
+
+-- S.W x S.H: the window's size in the terminal's pixels; frames are rendered
+-- at this size. S.OW x S.OH (sixel inside tmux only): the size tmux expects,
+-- because it reads a sixel with the pane's cell size and rescales it for the
+-- terminal. They differ when the pane kept tmux's 16x32 placeholder; the
+-- renderer then resizes each frame so that tmux's rescale is lossless.
 local function pixel_size()
-  local cell = opts().cell_size or kitty.cell_size()
-  return math.floor(S.cols * cell[1] + 0.5), math.floor(S.rows * cell[2] + 0.5)
+  local cell = opts().cell_size or term.terminal_cell_size()
+  S.W, S.H = math.floor(S.cols * cell[1] + 0.5), math.floor(S.rows * cell[2] + 0.5)
+  S.OW, S.OH = nil, nil
+  if S.proto == "sixel" and term.in_tmux then
+    local pane = term.cell_size()
+    if pane[1] ~= cell[1] or pane[2] ~= cell[2] then
+      S.OW, S.OH = math.floor(S.cols * pane[1] + 0.5), math.floor(S.rows * pane[2] + 0.5)
+    end
+  end
 end
 
 local function fit_scale()
@@ -124,17 +172,97 @@ local function message(text, hl)
     local pad = math.max(0, math.floor((S.cols - vim.fn.strdisplaywidth(l)) / 2))
     lines[#lines + 1] = (hl == "ErrorMsg" and "  " or string.rep(" ", pad)) .. l
   end
+  local had_sixel = S.proto == "sixel" and S.showing_image
   S.showing_image = false
   set_lines(lines, hl)
+  if had_sixel then
+    M._wipe()
+  end
 end
 
-local function show_placeholders()
+-- The buffer text under the image: kitty placeholders, or blank cells that a
+-- sixel is painted over.
+local function show_image_cells()
   if S.showing_image and S.placeholder_size == S.cols .. "x" .. S.rows then
     return
   end
   S.showing_image = true
   S.placeholder_size = S.cols .. "x" .. S.rows
-  set_lines(kitty.placeholder_lines(S.cols, S.rows), nil)
+  if S.proto == "sixel" then
+    local lines = {}
+    for i = 1, S.rows do
+      lines[i] = ""
+    end
+    set_lines(lines, nil)
+  else
+    set_lines(kitty.placeholder_lines(S.cols, S.rows), nil)
+  end
+end
+
+-- Sixel painting -------------------------------------------------------------
+--
+-- The terminal has no idea the image belongs to the float, so paint it after
+-- Neovim has flushed its own drawing, and again whenever Neovim redraws the
+-- window (which writes blank cells over it).
+
+local function paint()
+  if not S then
+    return
+  end
+  S.paint_pending = false
+  if S.proto ~= "sixel" or not S.showing_image or not S.sixel or not vim.api.nvim_win_is_valid(S.win) then
+    return
+  end
+  -- flush pending screen updates first, so none of them lands on the image
+  S.painting = true
+  pcall(vim.cmd.redraw)
+  S.painting = false
+  sixel.show(S.sixel, S.screen_row, S.screen_col)
+  S.paints = (S.paints or 0) + 1
+end
+
+local function schedule_paint()
+  if not S or S.paint_pending then
+    return
+  end
+  S.paint_pending = true
+  vim.schedule(paint)
+end
+
+-- Does window `win` share screen lines with the image? tmux drops a whole
+-- image when a line it covers is cleared or edited (not just the cells), so a
+-- redraw of the source window beside the float can take the image with it.
+local function shares_lines(win)
+  if win == S.win then
+    return true
+  end
+  local ok, pos = pcall(vim.api.nvim_win_get_position, win)
+  if not ok then
+    return false
+  end
+  local cfg = vim.api.nvim_win_get_config(win)
+  if cfg.relative ~= "" and (cfg.zindex or 50) > ZINDEX then
+    return false -- a popup above the preview: let it show
+  end
+  local top = pos[1] + 1 -- 1-based screen line
+  local bottom = top + vim.api.nvim_win_get_height(win) -- one extra for border / statusline
+  return top <= S.screen_row + S.rows - 1 and bottom >= S.screen_row
+end
+
+vim.api.nvim_set_decoration_provider(paint_ns, {
+  on_win = function(_, win)
+    if S and S.proto == "sixel" and S.showing_image and not S.painting and not S.paint_pending and shares_lines(win) then
+      schedule_paint()
+    end
+    return false
+  end,
+})
+
+--- Remove a painted sixel from the screen: clear and redraw everything.
+function M._wipe()
+  vim.schedule(function()
+    pcall(vim.cmd, "redraw!")
+  end)
 end
 
 local draw
@@ -155,8 +283,23 @@ local function frame_done(res, path, gen)
     return
   end
   S.retried = false
-  kitty.show(image_id, path, S.cols, S.rows)
-  show_placeholders()
+  if S.proto == "sixel" then
+    local f = io.open(path, "rb")
+    local data = f and f:read("*a")
+    if f then
+      f:close()
+    end
+    if not data or data == "" then
+      message("render failed:\ncould not read " .. path, "ErrorMsg")
+      return
+    end
+    S.sixel = data
+    show_image_cells()
+    schedule_paint()
+  else
+    kitty.show(image_id, path, S.cols, S.rows)
+    show_image_cells()
+  end
   footer()
   if S.dirty then
     S.dirty = false
@@ -174,10 +317,11 @@ draw = function()
   end
   S.busy = true
   S.frame = (S.frame + 1) % 2
-  local path = string.format("%s/float-%d-%d.png", renderer.tmpdir(), image_id, S.frame)
+  local six = S.proto == "sixel"
+  local path = string.format("%s/float-%d-%d.%s", renderer.tmpdir(), image_id, S.frame, six and "six" or "png")
   local gen = S.gen
   renderer.request({
-    cmd = "shot",
+    cmd = six and "sixel" or "shot",
     key = S.key,
     out = path,
     width = S.W,
@@ -185,6 +329,10 @@ draw = function()
     x = S.cx - S.W / (2 * S.scale),
     y = S.cy - S.H / (2 * S.scale),
     scale = S.scale,
+    colors = six and opts().sixel_colors or nil,
+    bg = six and S.bg or nil,
+    out_width = six and S.OW or nil,
+    out_height = six and S.OH or nil,
   }, function(res)
     frame_done(res, path, gen)
   end)
@@ -217,6 +365,7 @@ load = function(block)
       return
     end
     S.key, S.dw, S.dh = info.key, math.max(1, info.width), math.max(1, info.height)
+    S.bg = info.bg
     local bg = info.bg and tonumber(info.bg:sub(2), 16) or nil
     vim.api.nvim_set_hl(0, "MermaFloat", { fg = string.format("#%06x", image_id), ctermfg = image_id, bg = bg })
     vim.wo[S.win].winhighlight = "Normal:MermaFloat,NormalNC:MermaFloat"
@@ -383,10 +532,14 @@ local function relayout()
   if not S or not vim.api.nvim_win_is_valid(S.win) then
     return
   end
-  local cfg = layout()
+  local cfg = layout(S.proto)
   vim.api.nvim_win_set_config(S.win, vim.tbl_extend("force", cfg, { border = opts().border }))
   S.cols, S.rows = cfg.width, cfg.height
-  S.W, S.H = pixel_size()
+  S.screen_row, S.screen_col = screen_origin(cfg)
+  pixel_size()
+  if S.proto == "sixel" and S.showing_image then
+    M._wipe() -- the old image stays where the window used to be
+  end
   S.showing_image = false
   if S.key then
     local rel = S.scale / S.fit
@@ -405,12 +558,15 @@ function M.open(block)
     load(block)
     return
   end
-  kitty.enable_tmux_passthrough()
+  local proto = M.protocol() or "kitty"
+  if proto == "kitty" then
+    kitty.enable_tmux_passthrough()
+  end
   local src_win = vim.api.nvim_get_current_win()
   local buf = vim.api.nvim_create_buf(false, true)
   vim.bo[buf].bufhidden = "wipe"
   vim.bo[buf].filetype = "merma"
-  local cfg = layout()
+  local cfg = layout(proto)
   local win = vim.api.nvim_open_win(
     buf,
     true,
@@ -418,7 +574,7 @@ function M.open(block)
       style = "minimal",
       border = opts().border,
       noautocmd = false,
-      zindex = 60,
+      zindex = ZINDEX,
     })
   )
   for k, v in pairs({
@@ -443,12 +599,14 @@ function M.open(block)
     buf = buf,
     win = win,
     src_win = src_win,
+    proto = proto,
     cols = cfg.width,
     rows = cfg.height,
     gen = 0,
     frame = 0,
   }
-  S.W, S.H = pixel_size()
+  S.screen_row, S.screen_col = screen_origin(cfg)
+  pixel_size()
   map_keys(buf)
   hide_cursor(true)
 
@@ -468,12 +626,25 @@ function M.open(block)
     end,
   })
   vim.api.nvim_create_autocmd("VimResized", { group = group, callback = relayout })
-  vim.api.nvim_create_autocmd("VimLeavePre", {
-    group = group,
-    callback = function()
-      kitty.delete(image_id)
-    end,
-  })
+  if proto == "sixel" then
+    -- the compositor re-sends the cells under a closing popup without
+    -- redrawing our window: paint again
+    vim.api.nvim_create_autocmd({ "WinClosed", "WinResized", "CmdlineLeave", "FocusGained", "TabEnter" }, {
+      group = group,
+      callback = function()
+        if S and S.showing_image then
+          schedule_paint()
+        end
+      end,
+    })
+  else
+    vim.api.nvim_create_autocmd("VimLeavePre", {
+      group = group,
+      callback = function()
+        kitty.delete(image_id)
+      end,
+    })
+  end
   load(block)
 end
 
@@ -489,9 +660,15 @@ function M.close()
   S = nil
   pcall(vim.api.nvim_del_augroup_by_name, "merma.float")
   hide_cursor(false)
-  kitty.delete(image_id)
+  if st.proto == "kitty" then
+    kitty.delete(image_id)
+  end
   if vim.api.nvim_win_is_valid(st.win) then
     pcall(vim.api.nvim_win_close, st.win, true)
+  end
+  if st.proto == "sixel" then
+    -- cells that were blank before and after keep the painted image: repaint all
+    M._wipe()
   end
   if st.src_win and vim.api.nvim_win_is_valid(st.src_win) then
     pcall(vim.api.nvim_set_current_win, st.src_win)

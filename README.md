@@ -2,9 +2,11 @@
 
 Preview the mermaid diagrams in your markdown files without leaving Neovim.
 Put the cursor in a ` ```mermaid ` block, press `<leader>mm`, and the diagram
-opens in a floating window. Pan it with `h j k l` and zoom with `+ -`. If your
-terminal can't show images, it opens in zathura instead, and zathura follows
-your cursor from block to block.
+opens in a floating window. Pan it with `h j k l` and zoom with `+ -`. The
+float works in terminals with the kitty graphics protocol (kitty, ghostty) and
+in terminals with sixel graphics (Windows Terminal, foot, WezTerm, iTerm2,
+konsole, mlterm, tmux built with sixel). If your terminal can't show images,
+it opens in zathura instead, and zathura follows your cursor from block to block.
 
 ```
  ┌───────────────────────── mermaid ─────────────────────────┐
@@ -29,10 +31,17 @@ your cursor from block to block.
   the window. Text stays sharp at 800 %, and each frame takes about 50 ms.
 - **Fast key presses are merged.** Holding `l` or `+` never queues up stale
   frames: while one frame renders, only the newest view is kept.
-- **The image is placed as text.** The float uses the kitty graphics protocol
-  with *Unicode placeholders*. The image lives in placeholder characters, so it
+- **The image is placed as text.** With the kitty graphics protocol, the float
+  uses *Unicode placeholders*. The image lives in placeholder characters, so it
   moves, clips and hides with the window, and survives tmux pane and window
   switches.
+- **No frame pacing.** Chromium runs with `--disable-frame-rate-limit` and
+  writes lightly compressed PNGs, so a screenshot takes ~20 ms, not ~40 ms
+  plus PNG time.
+- **Sixel without dependencies.** On sixel terminals, the renderer turns each
+  frame into sixel itself (PNG decode, a palette made once per diagram,
+  run-length bands): a full-screen frame is ready about 50 ms after the key
+  press. Neovim paints it over the float's blank cells after each redraw.
 
 ## Requirements
 
@@ -40,9 +49,14 @@ your cursor from block to block.
 - Node.js ≥ 18
 - A Chromium-based browser: chromium, google-chrome, brave or edge. It only
   runs headless.
-- For the float: **kitty** or **ghostty**. Inside tmux you need
-  `set -g allow-passthrough on`; merma turns it on for the current pane if it
-  is off.
+- For the float, one of:
+  - **kitty** or **ghostty** (kitty graphics protocol). Inside tmux you need
+    `set -g allow-passthrough on`; merma turns it on for the current pane if
+    it is off.
+  - a **sixel** terminal: Windows Terminal ≥ 1.22, foot, WezTerm, iTerm2,
+    konsole, mlterm, contour, `xterm -ti vt340`. Inside tmux you need
+    tmux ≥ 3.4 built with `--enable-sixel` (`tmux display -p
+    '#{client_termfeatures}'` lists `sixel`); no passthrough is needed.
 - For the external viewer: **zathura** (with a PDF backend), or anything set
   in `external.cmd`.
 
@@ -147,6 +161,8 @@ require("merma").setup({
     max_fit_zoom = 2.0,        -- don't blow tiny diagrams up beyond 2x when fitting
     padding = 0.04,
     hide_cursor = true,
+    protocol = "auto",         -- "auto" | "kitty" | "sixel"; auto prefers kitty, then sixel
+    sixel_colors = 256,        -- colour registers per sixel frame
     cell_size = nil,           -- override the detected cell size in pixels, e.g. { 10, 22 }
     keys = { ... },            -- see "Keys in the float"; any action can be remapped or set to false
   },
@@ -176,9 +192,15 @@ Neovim ──JSON lines──▶ node renderer/server.mjs ──CDP over pipe─
                                                                      one <div> per diagram)
   render(code)  → mermaid.render() → SVG stays in the page (LRU of 40)
   shot(view)    → CSS transform + Page.captureScreenshot → PNG of exactly the float's pixel size
+  sixel(view)   → same screenshot → renderer/sixel.mjs → sixel DCS sequence
   pdf / svg     → Page.printToPDF / outerHTML (external viewer, :Merma export)
 Neovim ──kitty graphics (a=T,U=1,t=f)──▶ terminal; float buffer holds U+10EEEE placeholders
+Neovim ──save cursor, move to float, sixel, restore──▶ terminal; float buffer holds blank cells
 ```
+
+A sixel image is not text, so the terminal forgets which window it belongs to.
+merma paints it again whenever Neovim redraws the float or a window beside it,
+and clears the screen (`:redraw!`) when the float closes or shows an error.
 
 Memory: Chromium uses about 250 MB while it runs. It only starts when you open
 a file that has mermaid blocks, or when you preview something, and it stops
@@ -189,7 +211,24 @@ after `idle_timeout` with nothing previewed.
 - **The float stays empty inside tmux.** Check that `tmux show -Ap allow-passthrough`
   prints `on`, and that the outer terminal is kitty or ghostty.
 - **The image is offset or the wrong size.** Your terminal may not report its
-  pixel size. Set `float.cell_size = { w, h }`.
+  pixel size. Set `float.cell_size = { w, h }` to your terminal's cell size in
+  pixels. This matters most with sixel, where the image is drawn at its own
+  pixel size.
+- **Sixel: a popup over the float hides the diagram inside tmux.** tmux drops a
+  whole sixel image when any cell of it is drawn over. merma paints it again
+  when the popup closes. Outside tmux, the popup just covers part of the image.
+- **Sixel inside tmux is slower in some windows.** tmux reads a sixel with the
+  pane's cell size and rescales it for your terminal. When the terminal does
+  not report its pixel size through the pty (Windows Terminal), tmux asks it,
+  but windows created or resized before the answer arrives keep tmux's 16x32
+  placeholder. merma renders at the terminal's real size and resizes each
+  frame so tmux's rescale gives back exactly those pixels; tmux still has to
+  parse the bigger frame. `:checkhealth merma` says when this happens. A tmux
+  window created afterwards has the right size.
+- **Sixel: the float falls back to zathura inside tmux.** Your tmux was built
+  without sixel, or the outer terminal doesn't support it. Check
+  `tmux display -p '#{client_termfeatures}'` for `sixel`, or force
+  `float.protocol = "sixel"`.
 - **Wrong colors / no image without `termguicolors`.** In that mode, image ids
   use the 256-color palette. This works, but another program that shows kitty
   images could take the same id.
@@ -200,6 +239,7 @@ after `idle_timeout` with nothing previewed.
 
 ```sh
 nvim --headless -u NONE -l tests/run.lua                         # integration test: real renderer, fake terminal
+node tests/sixel_test.mjs                                        # PNG decoder + sixel encoder round trip
 nvim -u tests/minimal_init.lua examples/demo.md                  # try it by hand
 ```
 

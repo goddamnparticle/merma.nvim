@@ -10,6 +10,7 @@
 //   -> {"id":2,"cmd":"shot","key":"k","out":"/tmp/x.png","width":800,"height":600,"x":0,"y":0,"scale":2}
 //   -> {"id":3,"cmd":"pdf","key":"k","out":"/tmp/x.pdf"}
 //   -> {"id":4,"cmd":"svg","key":"k","out":"/tmp/x.svg"}
+//   -> {"id":5,"cmd":"sixel", ...same as shot..., "colors":256,"bg":"#1e1e2e","out_width":1792,"out_height":1792}
 //
 // Rendered diagrams stay in the page (one <div> per key), so zooming and
 // panning only costs a screenshot of an already laid-out SVG.
@@ -20,6 +21,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { createInterface } from "node:readline";
+import { pngToSixel } from "./sixel.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const MERMAID_JS = resolve(
@@ -100,6 +102,9 @@ const chrome = spawn(
     "--hide-scrollbars",
     "--allow-file-access-from-files",
     "--font-render-hinting=none",
+    // Screenshots wait for the next paced frame otherwise: ~40 ms each, even
+    // for a tiny view. Costs about 1 % of a core while the browser idles.
+    "--disable-frame-rate-limit",
     "about:blank",
   ],
   { stdio: ["ignore", "ignore", "pipe", "pipe", "pipe"] },
@@ -243,15 +248,77 @@ async function setViewport(w, h) {
 
 // Screenshot a view of diagram `key`: output is exactly width x height px,
 // showing diagram coordinates starting at (x, y), scaled by `scale`.
-async function cmdShot(req) {
+// optimizeForSpeed: Chromium compresses the PNG lightly (about 30 % faster on
+// a full-screen float). Older versions reject the parameter: then do without.
+let fastPng = true;
+async function capture() {
+  if (fastPng) {
+    try {
+      return await S("Page.captureScreenshot", { format: "png", fromSurface: true, optimizeForSpeed: true });
+    } catch (e) {
+      if (!/optimizeForSpeed|Invalid parameters/i.test(String(e.message))) throw e;
+      fastPng = false;
+    }
+  }
+  return await S("Page.captureScreenshot", { format: "png", fromSurface: true });
+}
+
+async function screenshot(req) {
   const w = Math.max(16, Math.min(8192, Math.round(req.width)));
   const h = Math.max(16, Math.min(8192, Math.round(req.height)));
   await setViewport(w, h);
   const args = [req.key, req.x ?? 0, req.y ?? 0, req.scale ?? 1].map((v) => JSON.stringify(v)).join(",");
   await evaluate(`window.mermaView(${args})`);
-  const shot = await S("Page.captureScreenshot", { format: "png", fromSurface: true });
-  writeAtomic(req.out, Buffer.from(shot.data, "base64"));
+  const shot = await capture();
+  return { png: Buffer.from(shot.data, "base64"), w, h };
+}
+
+async function cmdShot(req) {
+  const { png, w, h } = await screenshot(req);
+  writeAtomic(req.out, png);
   return { out: req.out, width: w, height: h };
+}
+
+// Same view as `shot`, written as a sixel DCS sequence for terminals without
+// the kitty graphics protocol. out_width / out_height: resize the frame to
+// this before encoding (tmux reads sixels with its pane cell size).
+const palettes = new Map(); // diagram + style -> palette of its first frame
+async function cmdSixel(req) {
+  const t0 = performance.now();
+  const { png } = await screenshot(req);
+  const t1 = performance.now();
+  const pkey = `${req.key}\0${req.bg || ""}\0${req.colors || 256}`;
+  let cache = palettes.get(pkey);
+  if (!cache) {
+    cache = {};
+    palettes.set(pkey, cache);
+    while (palettes.size > 32) palettes.delete(palettes.keys().next().value);
+  }
+  const six = pngToSixel(png, {
+    colors: req.colors,
+    bg: req.bg,
+    cache,
+    outWidth: req.out_width && Math.round(req.out_width),
+    outHeight: req.out_height && Math.round(req.out_height),
+  });
+  const t2 = performance.now();
+  writeAtomic(req.out, six.data);
+  const t3 = performance.now();
+  const r = (v) => Math.round(v * 10) / 10;
+  return {
+    out: req.out,
+    width: six.width,
+    height: six.height,
+    colors: six.colors,
+    bytes: six.data.length,
+    timing: {
+      screenshot: r(t1 - t0),
+      decode: r(six.timing.decode),
+      quantize: r(six.timing.quantize),
+      encode: r(six.timing.encode),
+      write: r(t3 - t2),
+    },
+  };
 }
 
 async function cmdPdf(req) {
@@ -278,6 +345,7 @@ async function cmdSvg(req) {
 }
 
 async function cmdForget(req) {
+  for (const k of palettes.keys()) if (k.startsWith(`${req.key}\0`)) palettes.delete(k);
   await evaluate(`window.mermaForget(${JSON.stringify(req.key)})`);
   return {};
 }
@@ -285,6 +353,7 @@ async function cmdForget(req) {
 const handlers = {
   render: cmdRender,
   shot: cmdShot,
+  sixel: cmdSixel,
   pdf: cmdPdf,
   svg: cmdSvg,
   forget: cmdForget,

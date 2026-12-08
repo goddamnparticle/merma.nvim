@@ -15,8 +15,8 @@ CONTENTS                                                      *merma-contents*
 1. INTRODUCTION                                                  *merma-intro*
 
 merma renders the mermaid code block under the cursor and shows it either in
-a floating window (kitty graphics protocol, works inside tmux) or in an
-external viewer such as zathura. A single headless Chromium is kept warm, so
+a floating window (kitty graphics protocol or sixel, works inside tmux) or in
+an external viewer such as zathura. A single headless Chromium is kept warm, so
 re-renders, pans and zooms take tens of milliseconds and text stays crisp at
 every zoom level.
 
@@ -25,7 +25,10 @@ every zoom level.
 
 - Node.js >= 18
 - chromium / google-chrome / brave / edge (used headless)
-- float viewer: kitty or ghostty (tmux: `set -g allow-passthrough on`)
+- float viewer, one of:
+  - kitty or ghostty (tmux: `set -g allow-passthrough on`)
+  - a sixel terminal: Windows Terminal >= 1.22, foot, WezTerm, iTerm2,
+    konsole, mlterm, contour (tmux: >= 3.4 built with --enable-sixel)
 - external viewer: zathura, or any program set in `external.cmd`
 
 Run |:checkhealth| merma to check your setup. The mermaid bundle is fetched
@@ -108,6 +111,8 @@ zathura reloads it on its own. While the viewer runs:
       pan_step = 0.1, big_pan_step = 0.5,
       zoom_step = 1.25, max_fit_zoom = 2.0, padding = 0.04,
       hide_cursor = true,
+      protocol = "auto",        -- "auto" | "kitty" | "sixel"
+      sixel_colors = 256,       -- colour registers per sixel frame
       cell_size = nil,          -- { w, h } pixels, if detection fails
       keys = { ... },
     },
@@ -119,6 +124,15 @@ zathura reloads it on its own. While the viewer runs:
   })
 <
 setup() is optional; without it the defaults are used.
+
+                                                               *merma-sixel*
+With `float.protocol = "auto"`, the float uses the kitty graphics protocol if
+the terminal is kitty or ghostty, else sixel if the terminal draws it (asked
+with a primary device attributes query; inside tmux, `#{client_termfeatures}`
+must list `sixel`). A sixel image is painted over blank cells at the float's
+screen position and painted again after Neovim redraws that area. Inside tmux,
+a popup drawn over the image removes it until the popup closes. If the image
+is too big or too small for the window, set `float.cell_size`.
 
 ==============================================================================
 7. LUA API                                                         *merma-api*

@@ -49,27 +49,16 @@ local function diac(i)
   return c
 end
 
-local in_tmux = vim.env.TMUX ~= nil and vim.env.TMUX ~= ""
+local term = require("merma.term")
+local in_tmux = term.in_tmux
 M.in_tmux = in_tmux
-
-local function tmux(args)
-  local r = vim.system(vim.list_extend({ "tmux" }, args), { text = true }):wait(1000)
-  return r and r.code == 0 and vim.trim(r.stdout or "") or nil
-end
-
-local function raw_send(data)
-  if vim.api.nvim_ui_send then
-    vim.api.nvim_ui_send(data)
-  else
-    vim.fn.chansend(vim.v.stderr, data)
-  end
-end
+local tmux = term.tmux
 
 local function send(data)
   if in_tmux then
     data = "\27Ptmux;" .. data:gsub("\27", "\27\27") .. "\27\\"
   end
-  raw_send(data)
+  term.raw_send(data)
 end
 
 local supported
@@ -114,38 +103,7 @@ function M.enable_tmux_passthrough()
   end
 end
 
---- Terminal cell size in pixels: { width, height }.
-local ffi_ok, ffi = pcall(require, "ffi")
-local ffi_defined = false
-function M.cell_size()
-  if ffi_ok then
-    if not ffi_defined then
-      ffi_defined = pcall(
-        ffi.cdef,
-        [[
-        typedef struct { unsigned short row, col, xpixel, ypixel; } merma_winsize;
-        int ioctl(int fd, unsigned long request, ...);
-      ]]
-      )
-      ffi_defined = true
-    end
-    local TIOCGWINSZ = vim.uv.os_uname().sysname == "Linux" and 0x5413 or 0x40087468
-    local ws = ffi.new("merma_winsize")
-    for _, fd in ipairs({ 2, 1, 0 }) do
-      if ffi.C.ioctl(fd, TIOCGWINSZ, ws) == 0 and ws.xpixel > 0 and ws.col > 0 then
-        return { ws.xpixel / ws.col, ws.ypixel / ws.row }
-      end
-    end
-  end
-  if in_tmux then
-    local s = tmux({ "display", "-p", "#{client_cell_width} #{client_cell_height}" })
-    local w, h = (s or ""):match("^(%d+) (%d+)$")
-    if w and tonumber(w) > 0 then
-      return { tonumber(w), tonumber(h) }
-    end
-  end
-  return { 10, 20 }
-end
+M.cell_size = term.cell_size
 
 --- Transmit a PNG file and (re)create a virtual placement of cols x rows cells.
 function M.show(id, path, cols, rows)

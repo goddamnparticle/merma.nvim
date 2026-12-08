@@ -3,8 +3,8 @@ local M = {}
 ---@class merma.Config
 M.defaults = {
   -- Where to show diagrams:
-  --   "auto"     float if the terminal speaks the kitty graphics protocol, else external
-  --   "float"    floating window inside Neovim (kitty / ghostty, tmux works with allow-passthrough)
+  --   "auto"     float if the terminal can show images (kitty graphics or sixel), else external
+  --   "float"    floating window inside Neovim (see float.protocol)
   --   "external" separate viewer program (zathura by default)
   viewer = "auto",
 
@@ -47,6 +47,14 @@ M.defaults = {
     max_fit_zoom = 2.0, -- never blow small diagrams up beyond this when fitting
     padding = 0.04, -- empty margin around the diagram when fitting
     hide_cursor = true,
+    -- How the image reaches the terminal:
+    --   "auto"  kitty graphics if the terminal has it, else sixel if it has that
+    --   "kitty" kitty graphics protocol with unicode placeholders (kitty, ghostty)
+    --   "sixel" sixel graphics (Windows Terminal, foot, WezTerm, iTerm2, konsole,
+    --           mlterm, tmux >= 3.4 built with sixel, ...)
+    protocol = "auto",
+    -- Colour registers used per sixel frame (most terminals allow 256).
+    sixel_colors = 256,
     -- Override the detected terminal cell size in pixels, e.g. { 10, 20 }.
     cell_size = nil,
     -- Remap or disable (false) keys inside the preview window.

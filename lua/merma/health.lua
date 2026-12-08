@@ -48,13 +48,26 @@ function M.check()
     end
   end
 
-  h.start("merma: float viewer (kitty graphics)")
+  h.start("merma: float viewer")
+  local float = require("merma.float")
+  local sixel = require("merma.sixel")
+  local term = require("merma.term")
+  local proto = float.protocol()
+  local wanted = config.float.protocol
   if kitty.supported() then
     h.ok("terminal supports kitty graphics unicode placeholders")
-  else
-    h.info("terminal not detected as kitty/ghostty: viewer=auto will use the external viewer")
   end
-  if kitty.in_tmux then
+  if sixel.supported() then
+    h.ok(term.in_tmux and "tmux draws sixel (client has the `sixel` feature)" or "terminal draws sixel")
+  elseif term.in_tmux then
+    h.info("tmux does not list `sixel` in #{client_termfeatures}: needs tmux >= 3.4 built with --enable-sixel")
+  end
+  if proto then
+    h.ok("float uses " .. proto .. (wanted == "auto" and " (auto)" or ""))
+  else
+    h.info("terminal not detected as kitty/ghostty or sixel-capable: viewer=auto will use the external viewer")
+  end
+  if proto == "kitty" and kitty.in_tmux then
     if kitty.tmux_passthrough_ok() then
       h.ok("tmux allow-passthrough is on")
     else
@@ -64,9 +77,26 @@ function M.check()
       )
     end
   end
-  local cell = config.float.cell_size or kitty.cell_size()
-  h.info(string.format("cell size: %sx%s px", cell[1], cell[2]))
-  if not vim.o.termguicolors then
+  local cell = config.float.cell_size or term.terminal_cell_size()
+  h.info(string.format("terminal cell size: %sx%s px", cell[1], cell[2]))
+  if proto == "sixel" and term.in_tmux then
+    local pane = term.cell_size()
+    if pane[1] ~= cell[1] or pane[2] ~= cell[2] then
+      h.info(
+        string.format(
+          "tmux reads sixels in this pane as %sx%s px cells (a stale window size): frames are rendered at %sx%s and resized for tmux, losslessly but with extra work for tmux. A window created after tmux learned the terminal's size avoids it.",
+          pane[1],
+          pane[2],
+          cell[1],
+          cell[2]
+        )
+      )
+    end
+  end
+  if proto == "sixel" and not config.float.cell_size then
+    h.info("sixel images are sized from the cell size: if the image overflows or underfills the float, set float.cell_size")
+  end
+  if proto == "kitty" and not vim.o.termguicolors then
     h.info("'termguicolors' is off: image ids use the 256-colour palette (works, ids <= 255)")
   end
 

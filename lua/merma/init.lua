@@ -51,6 +51,11 @@ function M.setup(opts)
       require("merma.renderer").stop()
     end,
   })
+  -- outside tmux, ask the terminal whether it draws sixel (answered asynchronously)
+  local o = config.options
+  if o.viewer ~= "external" and o.float.protocol ~= "kitty" and not require("merma.term").in_tmux then
+    require("merma.sixel").listen()
+  end
   -- buffers opened before setup() ran (lazy loading on ft)
   for _, buf in ipairs(vim.api.nvim_list_bufs()) do
     if vim.api.nvim_buf_is_loaded(buf) and vim.tbl_contains(config.options.filetypes, vim.bo[buf].filetype) then
@@ -69,7 +74,7 @@ local ensure_setup = M.setup_once
 local function pick_viewer(name)
   name = name or config.options.viewer
   if name == "auto" then
-    return require("merma.kitty").supported() and "float" or "external"
+    return require("merma.float").protocol() and "float" or "external"
   end
   return name
 end
