@@ -1,0 +1,139 @@
+*merma.txt*  Preview mermaid diagrams from markdown, inside Neovim
+
+==============================================================================
+CONTENTS                                                      *merma-contents*
+
+  1. Introduction ............................ |merma-intro|
+  2. Requirements ............................ |merma-requirements|
+  3. Usage ................................... |merma-usage|
+  4. Float keys .............................. |merma-keys|
+  5. External viewer ......................... |merma-external|
+  6. Configuration ........................... |merma-config|
+  7. Lua API ................................. |merma-api|
+
+==============================================================================
+1. INTRODUCTION                                                  *merma-intro*
+
+merma renders the mermaid code block under the cursor and shows it either in
+a floating window (kitty graphics protocol, works inside tmux) or in an
+external viewer such as zathura. A single headless Chromium is kept warm, so
+re-renders, pans and zooms take tens of milliseconds and text stays crisp at
+every zoom level.
+
+==============================================================================
+2. REQUIREMENTS                                           *merma-requirements*
+
+- Node.js >= 18
+- chromium / google-chrome / brave / edge (used headless)
+- float viewer: kitty or ghostty (tmux: `set -g allow-passthrough on`)
+- external viewer: zathura, or any program set in `external.cmd`
+
+Run |:checkhealth| merma to check your setup. The mermaid bundle is fetched
+by `build.sh`, by `:Merma build`, or on first use.
+
+==============================================================================
+3. USAGE                                                         *merma-usage*
+
+<leader>mm          In markdown buffers (normal mode): preview the block under
+                    the cursor, or the nearest block. In visual mode: preview
+                    the selected lines.
+
+                                                                      *:Merma*
+:[range]Merma               Preview the block under the cursor (or [range]).
+:Merma float                Preview in the floating window.
+:Merma external             Preview in the external viewer.
+:Merma export [{file}]      Write the diagram to {file} (.svg, .png or .pdf).
+                            Default: <buffer name>-<line>.svg
+:Merma close                Close the float and the external viewer.
+:Merma build                (Re)download mermaid.min.js.
+:Merma restart              Restart the renderer.
+
+<Plug>(merma-preview)       Mapping target for your own key.
+
+Recognised blocks: ```mermaid, ~~~mermaid, ```{mermaid}, ```mermaid <info>,
+including blocks indented under list items. Buffers with 'filetype' mermaid
+or named *.mmd / *.mermaid are treated as one diagram.
+
+==============================================================================
+4. FLOAT KEYS                                                     *merma-keys*
+
+  h j k l, arrows        pan (count multiplies: 5l)
+  H J K L, <C-u> <C-d>   pan by half a screen
+  + = i, <ScrollWheelUp>     zoom in
+  - _ o, <ScrollWheelDown>   zoom out
+  0 f                    fit to window
+  w                      fit width, jump to top
+  gg G                   top / bottom
+  n ]] <Tab>             next diagram in the file (source cursor follows)
+  N p [[ <S-Tab>         previous diagram
+  r                      reload the block from the buffer
+  x                      open in the external viewer
+  q <Esc>                close
+  ?                      list keys
+
+Remap any action through `float.keys` (see |merma-config|); set an action to
+false to disable it.
+
+==============================================================================
+5. EXTERNAL VIEWER                                            *merma-external*
+
+The diagram is written to one file (a vector PDF by default), and
+`external.cmd` is started on it once. The file is replaced atomically, so
+zathura reloads it on its own. While the viewer runs:
+
+- `follow`: moving the cursor into another mermaid block shows that block.
+- `live`:   editing the block re-renders it (debounced).
+
+==============================================================================
+6. CONFIGURATION                                                *merma-config*
+
+>lua
+  require("merma").setup({
+    viewer = "auto",            -- "auto" | "float" | "external"
+    theme = "auto",             -- mermaid theme, auto = dark/default
+    background = "auto",        -- "auto" | "#rrggbb" | "transparent"
+    mermaid_config = {},        -- merged into mermaid.initialize()
+    keymap = "<leader>mm",      -- false to disable
+    filetypes = { "markdown", ... },
+    renderer = {
+      node = "node",
+      browser = nil,            -- autodetect
+      prewarm = true,           -- start when a buffer has mermaid blocks
+      auto_build = true,
+      idle_timeout = 600000,    -- ms; 0 = keep running
+    },
+    float = {
+      width = 0.9, height = 0.9,
+      border = "rounded",
+      pan_step = 0.1, big_pan_step = 0.5,
+      zoom_step = 1.25, max_fit_zoom = 2.0, padding = 0.04,
+      hide_cursor = true,
+      cell_size = nil,          -- { w, h } pixels, if detection fails
+      keys = { ... },
+    },
+    external = {
+      cmd = { "zathura" },
+      format = "pdf",           -- "pdf" | "png" | "svg"
+      follow = true, live = true, debounce = 150, png_scale = 2,
+    },
+  })
+<
+setup() is optional; without it the defaults are used.
+
+==============================================================================
+7. LUA API                                                         *merma-api*
+
+require("merma").preview({opts})                           *merma.preview()*
+    Preview the block under the cursor. {opts}: `viewer`
+    ("float"|"external"|"auto"), `line1`, `line2` (a line range).
+
+require("merma").export({path})                             *merma.export()*
+    Export the block under the cursor to {path} (.svg/.png/.pdf).
+
+require("merma").close()                                     *merma.close()*
+    Close all viewers.
+
+require("merma").current_block({opts})               *merma.current_block()*
+    Return the block that would be previewed: { code, bufnr, start, stop }.
+
+ vim:tw=78:ts=8:ft=help:norl:

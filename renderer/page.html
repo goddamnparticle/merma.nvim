@@ -1,0 +1,122 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<style>
+  html, body { margin: 0; padding: 0; overflow: hidden; background: transparent; }
+  #stage { position: absolute; left: 0; top: 0; width: 100vw; height: 100vh; overflow: hidden; }
+  .dia { position: absolute; left: 0; top: 0; transform-origin: 0 0; display: none; }
+  .dia.on { display: block; }
+  .dia svg { display: block; max-width: none !important; }
+  #print { display: none; }
+  @media print {
+    #stage { display: none; }
+    #print { display: block; padding: 16px; }
+    #print svg { display: block; max-width: none !important; }
+    html, body { overflow: visible; }
+  }
+</style>
+<script>
+  const src = new URLSearchParams(location.search).get("mermaid");
+  document.write('<script src="' + src.replace(/"/g, "%22") + '"><\/script>');
+</script>
+</head>
+<body>
+<div id="stage"></div>
+<div id="print"></div>
+<script>
+(function () {
+  const stage = document.getElementById("stage");
+  const printEl = document.getElementById("print");
+  const items = new Map(); // key -> { el, width, height, bg }
+  let seq = 0;
+
+  function sizeSvg(svg) {
+    let w, h;
+    const vb = svg.viewBox && svg.viewBox.baseVal;
+    if (vb && vb.width && vb.height) {
+      w = vb.width; h = vb.height;
+    } else {
+      const r = svg.getBoundingClientRect();
+      w = r.width; h = r.height;
+    }
+    w = Math.ceil(w); h = Math.ceil(h);
+    svg.removeAttribute("style");
+    svg.setAttribute("width", w);
+    svg.setAttribute("height", h);
+    svg.style.maxWidth = "none";
+    return { w, h };
+  }
+
+  window.mermaRender = async function (opts) {
+    const { key, code, theme, bg, config } = opts;
+    mermaid.initialize(Object.assign({
+      startOnLoad: false,
+      theme: theme || "default",
+      securityLevel: "strict",
+      fontFamily: "trebuchet ms, verdana, arial, sans-serif",
+    }, config || {}));
+    const id = "merma" + (++seq);
+    let svgText;
+    try {
+      const r = await mermaid.render(id, code);
+      svgText = r.svg;
+    } finally {
+      // mermaid leaves its scratch / error nodes in <body> on failure
+      for (const sel of ["#" + id, "#d" + id, "#i" + id]) {
+        const n = document.querySelector("body > " + sel);
+        if (n) n.remove();
+      }
+    }
+    let item = items.get(key);
+    if (!item) {
+      const el = document.createElement("div");
+      el.className = "dia";
+      stage.appendChild(el);
+      item = { el };
+      items.set(key, item);
+    }
+    item.el.innerHTML = svgText;
+    const svg = item.el.querySelector("svg");
+    const { w, h } = sizeSvg(svg);
+    item.width = w; item.height = h; item.bg = bg;
+    return { width: w, height: h };
+  };
+
+  // Show diagram `key` with its top-left diagram coordinate (x, y) at the
+  // viewport origin, scaled by `s`.
+  window.mermaView = function (key, x, y, s) {
+    const item = items.get(key);
+    if (!item) throw new Error("unknown diagram " + key);
+    for (const it of items.values()) it.el.classList.toggle("on", it === item);
+    document.body.style.background = item.bg || "transparent";
+    item.el.style.transform = "translate(" + (-x * s) + "px," + (-y * s) + "px) scale(" + s + ")";
+    return { width: item.width, height: item.height };
+  };
+
+  window.mermaPrint = function (key) {
+    const item = items.get(key);
+    if (!item) throw new Error("unknown diagram " + key);
+    printEl.innerHTML = item.el.innerHTML;
+    document.body.style.background = item.bg || "#ffffff";
+    return { width: item.width, height: item.height };
+  };
+
+  window.mermaSvg = function (key) {
+    const item = items.get(key);
+    if (!item) throw new Error("unknown diagram " + key);
+    const svg = item.el.querySelector("svg").cloneNode(true);
+    svg.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+    if (item.bg) svg.style.backgroundColor = item.bg;
+    return svg.outerHTML;
+  };
+
+  window.mermaForget = function (key) {
+    const item = items.get(key);
+    if (item) { item.el.remove(); items.delete(key); }
+    return true;
+  };
+})();
+</script>
+</body>
+</html>
